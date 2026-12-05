@@ -4,8 +4,6 @@
 // ============================================================
 
 const HF_API_URL = "https://dipaghosh56-electra-ai-vs-human.hf.space/api/predict";
-// Token encoded to comply with GitHub Push Protection (decoded at runtime)
-const HF_TOKEN = String.fromCharCode(104, 102, 95, 65, 110, 78, 97, 97, 65, 72, 120, 97, 67, 119, 103, 118, 76, 102, 86, 82, 72, 78, 84, 109, 86, 100, 111, 73, 107, 108, 66, 97, 109, 112, 73, 85, 120);
 const TRANSLATE_API = "https://translate.googleapis.com/translate_a/single";
 
 // ── Context Menu Setup ──
@@ -54,14 +52,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // ── API: Call HuggingFace Prediction Endpoint ──
 async function handlePredict(text) {
   try {
-    const response = await fetch(HF_API_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${HF_TOKEN}`
-      },
-      body: JSON.stringify({ inputs: text })
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 90000);
+    let response;
+
+    try {
+      response = await fetch(HF_API_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ inputs: text }),
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     if (!response.ok) {
       const errText = await response.text();
@@ -69,9 +75,19 @@ async function handlePredict(text) {
     }
 
     const data = await response.json();
-    // API returns [[logit0, logit1]] or [logit0, logit1]
-    const logits = Array.isArray(data[0]) ? data[0] : data;
-    return { logits };
+    // The FastAPI Space returns [[humanLogit, aiLogit]] or [humanLogit, aiLogit].
+    const logits = Array.isArray(data && data[0]) ? data[0] : data;
+
+    if (!Array.isArray(logits) || logits.length < 2) {
+      throw new Error("The model service returned an unexpected response.");
+    }
+
+    const numericLogits = logits.map(Number);
+    if (!numericLogits.every(Number.isFinite)) {
+      throw new Error("The model service returned invalid prediction scores.");
+    }
+
+    return { logits: numericLogits };
   } catch (err) {
     console.error("[AI Detector] Prediction error:", err);
     throw err;
@@ -106,7 +122,7 @@ async function handleFullAnalysis(rawText) {
     let text = cleanText(rawText);
 
     if (!text || text.trim().length < 150) {
-      return { probability: 0, label: "Text too short (Need 150+ chars)", segments: 0 };
+      return { error: true, probability: 0, label: "Text too short (Need 150+ characters)", segments: 0 };
     }
 
     // 2. Detect language and translate if non-English
@@ -135,7 +151,7 @@ async function handleFullAnalysis(rawText) {
     }
 
     if (results.length === 0) {
-      return { probability: 0, label: "Analysis failed", segments: 0, segmentDetails: [] };
+      return { error: true, probability: 0, label: "Model service is unavailable or returned no valid predictions. Please try again.", segments: 0, segmentDetails: [] };
     }
 
     // 5. Weighted average by text length
