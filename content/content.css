@@ -16,10 +16,21 @@
 }
 
 /* ── Floating Toggle Button ── */
+#ai-detector-root {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  pointer-events: none;
+  isolation: isolate;
+}
+
+/* ── Floating Toggle Button ── */
 #ai-detector-toggle {
   position: fixed;
-  top: 20px;
-  right: 20px;
+  top: auto;
+  bottom: 24px;
+  right: 24px;
+  pointer-events: auto;
   z-index: 2147483647;
   width: 54px;
   height: 54px;
@@ -78,6 +89,7 @@
    ══════════════════════════════════════════════ */
 #ai-detector-panel {
   position: fixed;
+  pointer-events: none;
   top: 40px;
   right: 20px;
   z-index: 2147483646;
@@ -104,6 +116,7 @@
 }
 
 #ai-detector-panel.open {
+  pointer-events: auto;
   transform: translateX(0) scale(1);
   opacity: 1;
   pointer-events: all;
@@ -791,6 +804,7 @@
 #ai-detector-sel-btn {
   position: fixed;
   z-index: 2147483647;
+  pointer-events: auto;
   background: linear-gradient(135deg, #7c3aed, #3b82f6);
   border: none;
   border-radius: 10px;
