@@ -354,10 +354,10 @@
 
       updateGauge(response.probability);
       els.segmentInfo.textContent = "📝 Analyzed " + response.segments + " part" + (response.segments !== 1 ? "s" : "");
-      if (response.partial) {
-        setStatus("Partial result: " + response.failedSegments + " part(s) could not be analyzed.", false);
-      }
-      
+      const resultStatus = response.partial
+        ? "Partial result: " + response.failedSegments + " part(s) could not be analyzed."
+        : "";
+
       lastReportData = {
         probability: response.probability,
         segments: response.segments,
@@ -370,7 +370,7 @@
       };
       els.reportBtn.style.display = "flex";
 
-      setStatus("", false);
+      setStatus(resultStatus, false);
       showToast(response.probability, source);
     } catch (err) {
       setStatus("Error: " + err.message, false);
