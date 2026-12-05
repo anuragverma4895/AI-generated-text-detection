@@ -42,9 +42,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "ANALYZE_FULL") {
-    handleFullAnalysis(message.text)
+    const tabId = sender.tab && sender.tab.id;
+
+    handleFullAnalysis(message.text, progress => {
+      if (Number.isInteger(tabId)) {
+        chrome.tabs.sendMessage(tabId, {
+          type: "ANALYSIS_PROGRESS",
+          completed: progress.completed,
+          total: progress.total
+        }).catch(() => {});
+      }
+    })
       .then(sendResponse)
-      .catch(err => sendResponse({ error: err.message }));
+      .catch(err => sendResponse({ error: true, label: err.message }));
     return true;
   }
 });
@@ -115,76 +125,154 @@ async function handleTranslate(text) {
 }
 
 // ── Full Analysis Pipeline ──
-// Receives raw text → cleans → detects language → translates if needed → segments → predicts → averages
-async function handleFullAnalysis(rawText) {
+// Analyze independent text chunks concurrently while preserving their original order.
+async function handleFullAnalysis(rawText, onProgress = () => {}) {
   try {
-    // 1. Clean text
-    let text = cleanText(rawText);
+    let text = cleanText(String(rawText || ""));
 
-    if (!text || text.trim().length < 150) {
-      return { error: true, probability: 0, label: "Text too short (Need 150+ characters)", segments: 0 };
+    if (!text || text.length < 150) {
+      return {
+        error: true,
+        probability: 0,
+        label: "Text too short (Need 150+ characters)",
+        segments: 0
+      };
     }
 
-    // 2. Detect language and translate if non-English
     if (!isLikelyEnglish(text)) {
       const { translated } = await handleTranslate(text);
-      text = translated;
+      text = cleanText(translated);
     }
 
-    // 3. Segment text into chunks (~1500 chars each to stay within 512 tokens)
-    const segments = segmentText(text, 1500);
+    if (text.length < 150) {
+      return {
+        error: true,
+        probability: 0,
+        label: "Not enough text remained after translation. Please provide a longer sample.",
+        segments: 0
+      };
+    }
 
-    // 4. Predict each segment and store per-segment details
-    const results = [];
-    const segmentDetails = [];
-    for (const segment of segments) {
-      if (segment.trim().length < 10) continue;
-      try {
-        const { logits } = await handlePredict(segment);
-        const prob = softmax(logits);
-        results.push({ prob, length: segment.length });
-        segmentDetails.push({ text: segment, probability: prob * 100 });
-      } catch (e) {
-        console.warn("[AI Detector] Segment prediction failed:", e);
-        segmentDetails.push({ text: segment, probability: -1 }); // -1 = failed
+    const segments = segmentText(text, 1500)
+      .map((segment, index) => ({ segment: segment.trim(), index }))
+      .filter(item => item.segment.length >= 10);
+
+    if (segments.length === 0) {
+      return {
+        error: true,
+        probability: 0,
+        label: "No readable text was found to analyze.",
+        segments: 0
+      };
+    }
+
+    const outcomes = new Array(segments.length);
+    const concurrency = Math.min(3, segments.length);
+    let nextIndex = 0;
+    let completed = 0;
+
+    async function runWorker() {
+      while (true) {
+        const currentIndex = nextIndex++;
+        if (currentIndex >= segments.length) return;
+
+        const item = segments[currentIndex];
+
+        try {
+          const { logits } = await handlePredict(item.segment);
+          const probability = softmax(logits);
+
+          if (!Number.isFinite(probability)) {
+            throw new Error("The model returned an invalid probability.");
+          }
+
+          outcomes[currentIndex] = {
+            text: item.segment,
+            probability: probability * 100,
+            length: item.segment.length
+          };
+        } catch (error) {
+          console.warn("[AI Detector] Segment prediction failed:", error);
+          outcomes[currentIndex] = {
+            text: item.segment,
+            error: error.message,
+            length: item.segment.length
+          };
+        } finally {
+          completed++;
+          onProgress({ completed, total: segments.length });
+        }
       }
     }
 
-    if (results.length === 0) {
-      return { error: true, probability: 0, label: "Model service is unavailable or returned no valid predictions. Please try again.", segments: 0, segmentDetails: [] };
+    await Promise.all(
+      Array.from({ length: concurrency }, () => runWorker())
+    );
+
+    const successful = outcomes.filter(item => item && !item.error);
+    const failedSegments = outcomes.length - successful.length;
+
+    if (successful.length === 0) {
+      const firstError = outcomes.find(item => item && item.error);
+      return {
+        error: true,
+        probability: 0,
+        label: firstError
+          ? "Model service error: " + firstError.error
+          : "The model service returned no valid predictions. Please try again.",
+        segments: 0,
+        failedSegments
+      };
     }
 
-    // 5. Weighted average by text length
-    const totalLen = results.reduce((sum, r) => sum + r.length, 0);
-    const weightedProb = results.reduce((sum, r) => sum + (r.prob * r.length), 0) / totalLen;
+    const totalLength = successful.reduce((sum, item) => sum + item.length, 0);
+    const weightedProbability = successful.reduce(
+      (sum, item) => sum + (item.probability / 100) * item.length,
+      0
+    ) / totalLength;
 
-    const probability = weightedProb * 100;
+    const probability = weightedProbability * 100;
     let label;
+
     if (probability > 75) label = "Likely AI-Generated";
     else if (probability > 50) label = "Possibly AI-Generated";
     else if (probability > 30) label = "Mixed / Uncertain";
     else label = "Likely Human-Written";
 
-    // 6. Build sentence-level analysis for highlighting
+    const segmentDetails = outcomes
+      .filter(item => item && !item.error)
+      .map(item => ({ text: item.text, probability: item.probability }));
+
     const sentenceDetails = [];
-    for (const seg of segmentDetails) {
-      if (seg.probability < 0) continue; // skip failed segments
-      // Split each segment into sentences
-      const sentences = seg.text.split(/(?<=[.!?])\s+/);
+    for (const segment of segmentDetails) {
+      const sentences = segment.text.split(/(?<=[.!?])\s+/);
       for (const sentence of sentences) {
-        if (sentence.trim().length > 0) {
+        if (sentence.trim()) {
           sentenceDetails.push({
             text: sentence.trim(),
-            probability: seg.probability // inherit segment's probability
+            probability: segment.probability
           });
         }
       }
     }
 
-    return { probability, label, segments: results.length, segmentDetails, sentenceDetails };
-  } catch (err) {
-    console.error("[AI Detector] Full analysis error:", err);
-    return { probability: 0, label: "Error: " + err.message, segments: 0, error: true };
+    return {
+      probability,
+      label,
+      segments: successful.length,
+      segmentDetails,
+      sentenceDetails,
+      partial: failedSegments > 0,
+      failedSegments
+    };
+  } catch (error) {
+    console.error("[AI Detector] Full analysis error:", error);
+    return {
+      error: true,
+      probability: 0,
+      label: "Analysis failed: " + error.message,
+      segments: 0
+    };
   }
 }
 
