@@ -295,29 +295,39 @@
 
   // ── Text Extraction ──
   function extractPageText() {
-    const selectors = "p, article, main, section, h1, h2, h3, h4, h5, h6, li, td, th, blockquote, pre";
+    const selectors = "h1, h2, h3, h4, h5, h6, p, li, td, th, blockquote, pre";
     const elements = document.querySelectorAll(selectors);
+    const ignored = "script, style, noscript, nav, footer, header, aside, button, input, textarea, select, [aria-hidden='true']";
     const seen = new Set();
     const texts = [];
 
-    for (const el of elements) {
-      if (el.closest("#ai-detector-root")) continue;
-      if (el.offsetHeight === 0 && el.offsetWidth === 0) continue;
-      const text = getDirectText(el).trim();
-      if (text.length > 20 && !seen.has(text)) {
+    for (const element of elements) {
+      if (element.closest("#ai-detector-root, " + ignored)) continue;
+
+      const style = window.getComputedStyle(element);
+      if (style.display === "none" || style.visibility === "hidden") continue;
+      if (element.getClientRects().length === 0) continue;
+
+      const text = (element.innerText || element.textContent || "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      if (text.length >= 25 && !seen.has(text)) {
         seen.add(text);
         texts.push(text);
       }
     }
-    return texts.join("\n\n");
-  }
 
-  function getDirectText(element) {
-    let text = "";
-    for (const node of element.childNodes) {
-      if (node.nodeType === Node.TEXT_NODE) text += node.textContent;
+    const combinedText = texts.join("\n\n");
+    if (combinedText.length >= 150) return combinedText;
+
+    const mainContent = document.querySelector("main, article, [role='main']") || document.body;
+    if (mainContent && !mainContent.closest("#ai-detector-root")) {
+      const fallback = (mainContent.innerText || "").replace(/\s+/g, " ").trim();
+      if (fallback.length > combinedText.length) return fallback;
     }
-    return text;
+
+    return combinedText;
   }
 
   // ── Analysis ──
@@ -337,13 +347,16 @@
         text: text
       });
 
-      if (response.error) {
-        setStatus("Error: " + (response.label || response.error), false);
+      if (!response || response.error) {
+        setStatus("Error: " + ((response && response.label) || "Analysis failed. Please try again."), false);
         return;
       }
 
       updateGauge(response.probability);
-      els.segmentInfo.textContent = "📝 Analyzed " + response.segments + " segment" + (response.segments !== 1 ? "s" : "");
+      els.segmentInfo.textContent = "📝 Analyzed " + response.segments + " part" + (response.segments !== 1 ? "s" : "");
+      if (response.partial) {
+        setStatus("Partial result: " + response.failedSegments + " part(s) could not be analyzed.", false);
+      }
       
       lastReportData = {
         probability: response.probability,
@@ -381,35 +394,72 @@
 
   // ── Text Selection Handler ──
   let selTimeout = null;
-  document.addEventListener("mouseup", (e) => {
-    if (e.target.closest("#ai-detector-root")) return;
+
+  function hideSelectionButton() {
+    selBtn.style.display = "none";
+  }
+
+  function positionSelectionButton(rect) {
+    selBtn.style.display = "flex";
+
+    const buttonWidth = selBtn.offsetWidth || 110;
+    const buttonHeight = selBtn.offsetHeight || 34;
+    const margin = 8;
+    const left = Math.max(margin, Math.min(rect.left, window.innerWidth - buttonWidth - margin));
+    let top = rect.bottom + margin;
+
+    if (top + buttonHeight > window.innerHeight - margin) {
+      top = rect.top - buttonHeight - margin;
+    }
+
+    top = Math.max(margin, Math.min(top, window.innerHeight - buttonHeight - margin));
+    selBtn.style.left = left + "px";
+    selBtn.style.top = top + "px";
+  }
+
+  document.addEventListener("mouseup", event => {
+    if (event.target instanceof Element && event.target.closest("#ai-detector-root")) return;
+
     clearTimeout(selTimeout);
     selTimeout = setTimeout(() => {
-      const sel = window.getSelection();
-      const text = (sel.toString() || "").trim();
-      if (text.length > 20) {
-        const range = sel.getRangeAt(0);
-        const rect = range.getBoundingClientRect();
-        selBtn.style.display = "flex";
-        selBtn.style.left = (rect.left + window.scrollX) + "px";
-        selBtn.style.top = (rect.bottom + window.scrollY + 8) + "px";
-        selBtn.onclick = (ev) => {
-          ev.stopPropagation();
-          selBtn.style.display = "none";
-          openPanel();
-          els.selectionInfo.classList.add("visible");
-          els.selectionPreview.textContent = text.substring(0, 100) + (text.length > 100 ? "…" : "");
-          analyzeText(text, "selected text");
-        };
-      } else {
-        selBtn.style.display = "none";
+      const selection = window.getSelection();
+      if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+        hideSelectionButton();
+        return;
       }
-    }, 300);
+
+      const text = (selection.toString() || "").trim();
+      if (text.length < 150) {
+        hideSelectionButton();
+        return;
+      }
+
+      const rect = selection.getRangeAt(0).getBoundingClientRect();
+      if (!rect || (!rect.width && !rect.height)) {
+        hideSelectionButton();
+        return;
+      }
+
+      positionSelectionButton(rect);
+      selBtn.onclick = event => {
+        event.stopPropagation();
+        hideSelectionButton();
+        openPanel();
+        els.selectionInfo.classList.add("visible");
+        els.selectionPreview.textContent = text.substring(0, 120) + (text.length > 120 ? "…" : "");
+        analyzeText(text, "selected text");
+      };
+    }, 180);
   });
 
-  document.addEventListener("mousedown", (e) => {
-    if (e.target !== selBtn && !selBtn.contains(e.target)) selBtn.style.display = "none";
+  document.addEventListener("mousedown", event => {
+    if (event.target !== selBtn && !selBtn.contains(event.target)) {
+      hideSelectionButton();
+    }
   });
+
+  window.addEventListener("scroll", hideSelectionButton, true);
+  window.addEventListener("resize", hideSelectionButton);
 
   // ── Toast ──
   let toastTimer = null;
@@ -431,11 +481,18 @@
   }
 
   // ── Messages from background (context menu) ──
-  chrome.runtime.onMessage.addListener((msg) => {
+  chrome.runtime.onMessage.addListener(msg => {
+    if (msg.type === "ANALYSIS_PROGRESS") {
+      if (isPanelOpen) {
+        setStatus("Analyzing " + msg.completed + " of " + msg.total + " parts…", true);
+      }
+      return;
+    }
+
     if (msg.type === "ANALYZE_SELECTION") {
       openPanel();
       els.selectionInfo.classList.add("visible");
-      els.selectionPreview.textContent = msg.text.substring(0, 100) + (msg.text.length > 100 ? "…" : "");
+      els.selectionPreview.textContent = msg.text.substring(0, 120) + (msg.text.length > 120 ? "…" : "");
       analyzeText(msg.text, "selected text");
     }
   });
