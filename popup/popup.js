@@ -1,9 +1,39 @@
+// Load optional extension libraries only when their feature is used.
+const extensionScriptPromises = new Map();
+
+function loadExtensionScript(path) {
+  if (extensionScriptPromises.has(path)) {
+    return extensionScriptPromises.get(path);
+  }
+
+  const promise = new Promise((resolve, reject) => {
+    if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.getURL) {
+      reject(new Error("Extension runtime is unavailable."));
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = chrome.runtime.getURL(path);
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      script.remove();
+      extensionScriptPromises.delete(path);
+      reject(new Error("Could not load " + path + ". Reload the extension and try again."));
+    };
+    (document.head || document.documentElement).appendChild(script);
+  });
+
+  extensionScriptPromises.set(path, promise);
+  return promise;
+}
+
 // ============================================================
 // AI Text Detector — Popup Script (v2 with PDF Upload)
 // Handles text input + PDF upload analysis
 // ============================================================
 
-document.addEventListener("DOMContentLoaded", () => {
+function initializePopup() {
   // ── DOM Refs ──
   const textInput = document.getElementById("text-input");
   const analyzeBtn = document.getElementById("analyze-btn");
@@ -180,11 +210,16 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const arrayBuffer = await file.arrayBuffer();
 
-      // Check if pdf.js is available
+      // Load the PDF reader only when the user chooses the PDF feature.
+      try {
+        await loadExtensionScript("lib/pdf.min.js");
+      } catch (libraryError) {
+        console.warn("[AI Detector] PDF.js could not be loaded; using basic extraction.", libraryError);
+      }
+
       if (typeof pdfjsLib !== "undefined") {
         extractedPdfText = await extractWithPdfJs(arrayBuffer);
       } else {
-        // Fallback: basic binary text extraction
         extractedPdfText = extractTextFallback(arrayBuffer);
       }
 
@@ -301,8 +336,8 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    if (text.length < 20) {
-      showError("Text is too short. Please enter at least 20 characters for meaningful analysis.");
+    if (text.length < 150) {
+      showError("Text is too short. Please enter at least 150 characters for meaningful analysis.");
       return;
     }
 
@@ -310,9 +345,25 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   if (generateReportBtn) {
-    generateReportBtn.addEventListener("click", () => {
-      if (lastReportData) {
+    generateReportBtn.addEventListener("click", async () => {
+      if (!lastReportData) return;
+
+      generateReportBtn.disabled = true;
+      try {
+        // PDF/report dependencies are loaded only when a report is requested.
+        await loadExtensionScript("lib/html2pdf.bundle.min.js");
+        await loadExtensionScript("report-generator.js");
+
+        if (typeof downloadAndOpenReport !== "function") {
+          throw new Error("The report generator did not initialize correctly.");
+        }
+
         downloadAndOpenReport(lastReportData);
+      } catch (err) {
+        console.error("[AI Detector] Report generation error:", err);
+        showError("Could not generate the report: " + err.message);
+      } finally {
+        generateReportBtn.disabled = false;
       }
     });
   }
@@ -423,33 +474,23 @@ document.addEventListener("DOMContentLoaded", () => {
     barHumanVal.style.color = "#22c55e";
   }
 
-  // ══════════════════════════════════════════
-  //  API STATUS CHECK
-  // ══════════════════════════════════════════
-  checkAPIStatus();
+  // Do not call the model just to open the popup.
+  // The hosted Space may be asleep; inference starts only after the user clicks Analyze.
+  const statusDot = document.querySelector(".status-dot");
+  const statusText = document.querySelector(".status-text");
+  const statusEl = document.getElementById("connection-status");
 
-  async function checkAPIStatus() {
-    const statusDot = document.querySelector(".status-dot");
-    const statusText = document.querySelector(".status-text");
-    const statusEl = document.getElementById("connection-status");
-
-    try {
-      const response = await chrome.runtime.sendMessage({
-        type: "PREDICT",
-        text: "test"
-      });
-
-      if (response.error) {
-        statusDot.style.background = "#f59e0b";
-        statusText.textContent = "Degraded";
-        statusEl.style.background = "rgba(245, 158, 11, 0.1)";
-        statusEl.style.borderColor = "rgba(245, 158, 11, 0.2)";
-      }
-    } catch {
-      statusDot.style.background = "#ef4444";
-      statusText.textContent = "Offline";
-      statusEl.style.background = "rgba(239, 68, 68, 0.1)";
-      statusEl.style.borderColor = "rgba(239, 68, 68, 0.2)";
-    }
+  if (statusDot && statusText && statusEl) {
+    statusDot.style.background = "#22c55e";
+    statusText.textContent = "Ready";
+    statusText.style.color = "#22c55e";
+    statusEl.style.background = "rgba(34, 197, 94, 0.08)";
+    statusEl.style.borderColor = "rgba(34, 197, 94, 0.15)";
   }
-});
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initializePopup, { once: true });
+} else {
+  initializePopup();
+}
